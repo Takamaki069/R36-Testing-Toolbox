@@ -12,7 +12,7 @@ Everything runs directly on the handheld through a gamepad-controlled menu. No i
 
 ## Project Status & Compatibility
 
-The toolbox has been tested on an R36H Pro Max (1024x768) running a dArkOS-based system, as well as successfully started and tested on a second ArkOS-based distribution.
+Please note: this is tested on only a small number of setups. Stress testing, overclocking and undervolting are at your own risk, so back up your SD card first.
 
 | Hardware | Operating System | Status |
 |---|---|---|
