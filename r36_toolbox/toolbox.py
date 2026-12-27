@@ -7,6 +7,7 @@ import pygame as pg
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = os.path.join(HERE, "buttons.json")
 W, H = 640, 480
+VERSION, AUTHOR = "v0.15", "AnubisWithCoffee"
 BG, FG, DIM, HI, OK, BAD = (16,18,24), (235,235,235), (130,135,150), (255,190,40), (80,220,120), (255,90,90)
 
 pg.init()
@@ -119,8 +120,20 @@ def learn_keys(redo=False):
     except OSError:
         pass
 
-def menu(title, items):
-    sel = 0
+def default_of(freqs, target):
+    """The target clock, or the nearest one below it on this device."""
+    return max([f for f in freqs if f <= target] or [min(freqs)]) if freqs else None
+
+def clocks(*paths):
+    return sorted({int(f) for p in paths for f in read(p, "").split() if f.isdigit()}, reverse=True)
+
+def cpu_clocks():
+    return clocks(POL + "scaling_available_frequencies", POL + "scaling_boost_frequencies")
+
+def gpu_clocks():
+    return clocks(gpu_dev() + "/available_frequencies") if gpu_dev() else []
+
+def menu(title, items, sel=0):
     while True:
         for k in inputs():
             if k == "up": sel = (sel - 1) % len(items)
@@ -128,6 +141,8 @@ def menu(title, items):
             if k == "b": return
             if k == "a" and items[sel][1]: items[sel][1]()
         frame(title, "D-pad/stick: Move   A: Select   B: Back")
+        if title.startswith("R36 Testing Toolbox"):
+            text("by " + AUTHOR, W - 220, 22, DIM)
         for i, (label, fn) in enumerate(items):
             color = HI if i == sel else FG if fn else DIM
             text(("> " if i == sel else "  ") + label + ("" if fn else "  (coming soon)"),
@@ -187,6 +202,7 @@ def save_report():
     path = os.path.join(HERE, time.strftime("report_%Y%m%d_%H%M%S.txt"))
     try:
         with open(path, "w") as f:
+            f.write("R36 Testing Toolbox %s by %s\n" % (VERSION, AUTHOR))
             f.writelines("%s: %s\n" % r for r in sysinfo())
         msg = "Saved " + path
     except OSError as e:
@@ -607,13 +623,14 @@ def burn_test(khz, minutes):
         set_max(int(old))
 
 def clock_menu():
-    freqs = sorted({int(f) for n in ("scaling_available_frequencies", "scaling_boost_frequencies")
-                    for f in read(POL + n, "").split() if f.isdigit()}, reverse=True)
+    freqs = cpu_clocks()[:10]
     if not freqs: return message("No clock list found")
+    best = default_of(freqs, 1296000)
     def pick(f):
         return lambda: menu("%d MHz limit" % (f // 1000), [
             ("%d min" % m, lambda m=m: burn_test(f, m)) for m in (1, 10, 30)])
-    menu("Max clock", [("%d MHz" % (f // 1000), pick(f)) for f in freqs[:10]])
+    menu("Max clock", [("%d MHz%s" % (f // 1000, "  (default)" if f == best else ""), pick(f))
+                       for f in freqs], freqs.index(best))
 
 def gl_info():
     global screen
@@ -761,14 +778,14 @@ def vk_test(freq, minutes):
         if old.isdigit(): set_max(int(old), path)
 
 def gpu_menu(runner=None):
-    dev = gpu_dev()
-    freqs = sorted({int(f) for f in read(dev + "/available_frequencies", "").split()
-                    if f.isdigit()}, reverse=True) if dev else []
+    freqs = gpu_clocks()[:9]
     if not freqs: return notice("GPU Stress", "No GPU clock list found")
+    best = default_of(freqs, 520000000)
     def pick(f):
         return lambda: menu("GPU %d MHz limit" % (f // 1000000), [
             ("%d min" % m, lambda m=m: (runner or gpu_test)(f, m)) for m in (1, 10, 30)])
-    menu("GPU max clock", [("%d MHz" % (f // 1000000), pick(f)) for f in freqs[:9]])
+    menu("GPU max clock", [("%d MHz%s" % (f // 1000000, "  (default)" if f == best else ""), pick(f))
+                           for f in freqs], freqs.index(best))
 
 def runtimes():
     lines = ["-- System --", "Python " + platform.python_version(),
@@ -917,45 +934,6 @@ def battery_test(minutes):
     finally:
         stop.set()
 
-def plug_test():
-    tick, rows = 0, []
-    while "b" not in inputs():
-        if time.time() >= tick:
-            tick = time.time() + 1
-            jack, name = [], ""
-            for l in run(["amixer", "-c", "0", "contents"], 3):
-                if "name=" in l: name = l.split("name=")[1].strip("'")
-                elif ": values=" in l and "Jack" in name:
-                    jack.append("%s: %s" % (name, l.split("=")[1]))
-            jack += [read(f) for f in glob.glob("/sys/class/extcon/*/state")]
-            usb = [read(f) for f in glob.glob("/sys/bus/usb/devices/[0-9]*/product")]
-            rows = (["-- Jack / connector state --"] + (jack or ["Not reported by this device"])
-                    + ["", "-- USB devices --"] + (usb or ["None"]))
-        frame("Headphone / USB", "Plug and unplug.  B: Back")
-        for i, line in enumerate(" ".join(r.split()) for r in rows[:13]):
-            text(line[:55], 20, 60 + i * 27)
-        flip()
-
-def brightness_test():
-    dirs = glob.glob("/sys/class/backlight/*")
-    if not dirs: return notice("Brightness", "No backlight control found")
-    path = dirs[0] + "/brightness"
-    old, top = read(path), int(read(dirs[0] + "/max_brightness", "255"))
-    level, ok = 10, True
-    try:
-        while True:
-            for k in inputs():
-                if k == "b": return
-                if k in ("left", "right"):
-                    level = max(1, min(10, level + (1 if k == "right" else -1)))
-                    ok = set_max(max(1, top * level // 10), path)
-            frame("Brightness", "Left/Right: Change   B: Back")
-            pg.draw.rect(canvas, FG, (60, 150, 520, 90))
-            text("Level %d / 10" % level if ok else "Cannot change brightness", 60, 280, FG, big)
-            flip()
-    finally:
-        if old.isdigit(): set_max(int(old), path)
-
 def choose(title, note, options):
     sel = 0
     pg.event.clear()
@@ -971,28 +949,22 @@ def choose(title, note, options):
             text(("> " if i == sel else "  ") + o, 40, 150 + i * 45, HI if i == sel else FG, big)
         flip()
 
-def top_gpu():
-    dev = gpu_dev()
-    f = [int(x) for x in read(dev + "/available_frequencies", "").split()] if dev else []
-    return max(f) if f else None
-
 def run_all():
     net = lambda: any(n.startswith("wl") for n in os.listdir("/sys/class/net"))
     bt = lambda: bool(glob.glob("/sys/class/bluetooth/*"))
     yes = lambda: True
     steps = [("Screen colours", screen_test, yes), ("Buttons", button_test, yes),
              ("Button chatter", chatter_test, yes), ("Sticks", stick_test, yes), ("Rumble", rumble, yes),
-             ("Speakers/headphones", audio_test, yes), ("Jack and USB", plug_test, yes),
-             ("Brightness", brightness_test, yes), ("SD1 speed", lambda: sd_test("/roms"), yes),
+             ("Speakers/headphones", audio_test, yes), ("SD1 speed", lambda: sd_test("/roms"), yes),
              ("SD2 speed", lambda: sd_test("/roms2"), lambda: os.path.ismount("/roms2")),
-             ("RAM 5 min", ram_test, yes), ("CPU 1 min", lambda: cpu_test(1), yes),
-             ("GPU 1 min", lambda: gpu_test(top_gpu(), 1), top_gpu),
+             ("RAM 5 min", ram_test, yes), ("CPU 1 min at 1296 MHz", lambda: burn_test(default_of(cpu_clocks(), 1296000), 1), cpu_clocks),
+             ("GPU 1 min at 520 MHz", lambda: gpu_test(default_of(gpu_clocks(), 520000000), 1), gpu_clocks),
              ("Wi-Fi", lambda: show_job("Wi-Fi", wifi_job), net),
              ("Bluetooth", lambda: show_job("Bluetooth", bt_job), bt),
-             ("Power monitor", power_monitor, yes),
-             ("Kernel errors", lambda: show_job("Kernel errors", kernel_errors), yes)]
+             ("Power monitor", power_monitor, yes)]
     path = os.path.join(HERE, time.strftime("report_checklist_%Y%m%d_%H%M%S.txt"))
     with open(path, "w") as f:
+        f.write("R36 Testing Toolbox %s by %s\n" % (VERSION, AUTHOR))
         f.writelines("%s: %s\n" % r for r in sysinfo())
         f.write("\n-- Checklist --\n")
         for n, (name, fn, present) in enumerate(steps):
@@ -1012,7 +984,7 @@ def run_all():
 
 def main():
     learn_keys()
-    menu("R36 Testing Toolbox v0.12", [
+    menu("R36 Testing Toolbox " + VERSION, [
         ("Run All checklist", run_all),
         ("System Info", lambda: menu("System Info", [("Hardware and OS", show_info),
             ("Runtimes", lambda: show_job("Runtimes", runtimes)),
@@ -1020,15 +992,19 @@ def main():
         ("Controller", lambda: menu("Controller", [("Button test", button_test),
             ("Sticks: drift / dead zone / circle", stick_test), ("Rumble", rumble), ("Button chatter", chatter_test), ("Redo button setup", lambda: learn_keys(True))])),
         ("Sound & Vision", lambda: menu("Sound & Vision", [("Dead pixels / colours", screen_test),
-            ("Speakers / headphones", audio_test),
-            ("Headphone / USB detect", plug_test), ("Brightness", brightness_test)])),
+            ("Speakers / headphones", audio_test)])),
         ("Performance & Stability", lambda: menu("Performance", [
-            ("CPU stress 1 min", lambda: cpu_test(1)), ("CPU stress 10 min", lambda: cpu_test(10)),
-            ("CPU stress 30 min", lambda: cpu_test(30)), ("RAM test 5 min", ram_test),
-            ("CPU max stress (pick clock)", clock_menu),
-            ("OpenGL ES info", gl_info),
-            ("Vulkan info", lambda: show_job("Vulkan", lambda: run(["vulkaninfo", "--summary"]))),
-            ("GPU stress: OpenGL ES", gpu_menu), ("GPU stress: Vulkan", lambda: gpu_menu(vk_test))])),
+            ("CPU tests", lambda: menu("CPU tests", [
+                ("CPU max stress (pick clock)", clock_menu),
+                ("CPU stress 1 min", lambda: cpu_test(1)), ("CPU stress 10 min", lambda: cpu_test(10)),
+                ("CPU stress 30 min", lambda: cpu_test(30))])),
+            ("GPU tests", lambda: menu("GPU tests", [
+                ("GPU stress: OpenGL ES", gpu_menu), ("GPU stress: Vulkan", lambda: gpu_menu(vk_test)),
+                ("OpenGL ES info", gl_info),
+                ("Vulkan info", lambda: show_job("Vulkan", lambda: run(["vulkaninfo", "--summary"])))])),
+            ("RAM tests", lambda: menu("RAM tests", [
+                ("RAM test %d min%s" % (m, "  (default)" if m == 5 else ""), lambda m=m: ram_test(m))
+                for m in (5, 10, 30)]))])),
         ("Storage", lambda: menu("Storage", [("Test SD1 (/roms)", lambda: sd_test("/roms")),
             ("Test SD2 (/roms2)", lambda: sd_test("/roms2")),
             ("Full check SD1 (slow)", lambda: fill_test("/roms")),
