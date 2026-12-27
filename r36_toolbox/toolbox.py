@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """R36 Toolbox v0.1 - diagnostics for ArkOS / dArkOS handhelds."""
 import os, glob, math, time, json, hashlib, mmap, random, shutil, platform, threading
-import array, subprocess, textwrap
+import array, subprocess, textwrap, re
 import pygame as pg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -12,6 +12,9 @@ BG, FG, DIM, HI, OK, BAD = (16,18,24), (235,235,235), (130,135,150), (255,190,40
 pg.init()
 screen = pg.display.set_mode((0, 0), pg.FULLSCREEN)
 canvas = pg.Surface((W, H))
+print("Video:", pg.display.get_driver(), screen.get_size(), "SDL", pg.get_sdl_version(), flush=True)
+if pg.display.get_driver() in ("offscreen", "dummy"):
+    raise SystemExit("SDL found no real display driver")
 font, big = pg.font.Font(None, 28), pg.font.Font(None, 40)
 pg.mouse.set_visible(False)
 joy = pg.joystick.Joystick(0) if pg.joystick.get_count() else None
@@ -22,6 +25,7 @@ keys = {"a": 1, "b": 0, "x": 2, "y": 3, "l1": 4, "r1": 5, "l2": 6, "r2": 7,
         "select": 12, "start": 13, "up": 8, "down": 9, "left": 10, "right": 11,
         "l3": 14, "r3": 15, "fn": 16}
 stick_held = None
+rep_name, rep_at = None, 0
 labels = {}
 
 def read(path, default="unknown"):
@@ -50,7 +54,7 @@ def flip():
 
 def inputs():
     """Named presses from buttons, D-pad hat, either stick or a keyboard."""
-    global stick_held
+    global stick_held, rep_name, rep_at
     out = []
     kb = {pg.K_UP:"up", pg.K_DOWN:"down", pg.K_LEFT:"left", pg.K_RIGHT:"right",
           pg.K_RETURN:"a", pg.K_ESCAPE:"b"}
@@ -70,6 +74,18 @@ def inputs():
                 now = "down" if joy.get_axis(i) > 0 else "up"
         if now and now != stick_held: out.append(now)
         stick_held = now
+        held = now
+        for n in ("up", "down", "left", "right"):
+            if keys[n] < joy.get_numbuttons() and joy.get_button(keys[n]): held = n
+        for h in range(joy.get_numhats()):
+            x, y = joy.get_hat(h)
+            if y: held = "up" if y > 0 else "down"
+            elif x: held = "right" if x > 0 else "left"
+        # hold a direction for 1 second to auto-repeat
+        if held != rep_name:
+            rep_name, rep_at = held, time.time() + 1
+        elif held and time.time() >= rep_at:
+            out.append(held); rep_at = time.time() + 0.08
     return out
 
 def learn_keys(redo=False):
@@ -115,7 +131,7 @@ def menu(title, items):
         for i, (label, fn) in enumerate(items):
             color = HI if i == sel else FG if fn else DIM
             text(("> " if i == sel else "  ") + label + ("" if fn else "  (coming soon)"),
-                 30, 70 + i * 40, color)
+                 30, 62 + i * min(40, 380 // len(items)), color)
         flip()
 
 def temp():
@@ -518,8 +534,7 @@ def bt_job():
 
 POL = "/sys/devices/system/cpu/cpufreq/policy0/"
 
-def set_max(khz):
-    path = POL + "scaling_max_freq"
+def set_max(khz, path=POL + "scaling_max_freq"):
     try:
         with open(path, "w") as f: f.write(str(khz))
     except OSError:
@@ -612,7 +627,7 @@ def gl_info():
     show_job("OpenGL ES", lambda: [l for l in out if not l.startswith(("arm_release", "Failed", "pygame ", "Hello"))])
 
 def results():
-    files = [f for pat in ("report_*.txt", "cpu_log.txt", "ram_log.txt")
+    files = [f for pat in ("report_*.txt", "cpu_log.txt", "ram_log.txt", "gpu_log.txt", "battery_log.txt")
              for f in glob.glob(os.path.join(HERE, pat))]
     return sorted(files, key=os.path.getmtime, reverse=True)
 
@@ -653,33 +668,376 @@ def cleanup():
                 return notice("Cleanup", "Deleted %d, failed %d" % (len(files) - failed, failed))
         frame("Cleanup", "X: Delete all   B: Cancel")
         text("Delete %d result files?" % len(files), 20, 180, FG, big)
-        text("Reports and CPU/RAM logs. Button map is kept.", 20, 240, DIM)
+        text("Reports and test logs. Button map is kept.", 20, 240, DIM)
         flip()
 
 def notice(title, msg):
     while "b" not in inputs():
         frame(title); text(msg, 20, 200); flip()
 
+def gpu_dev():
+    d = glob.glob("/sys/class/devfreq/*gpu*")
+    return d[0] if d else None
+
+def gpu_test(freq, minutes):
+    global screen
+    dev = gpu_dev()
+    old = read(dev + "/max_freq", "")
+    code = None
+    pg.display.quit()
+    try:
+        code = subprocess.call(["python3", os.path.join(HERE, "gpu.py"), str(freq), str(minutes),
+                                str(keys["b"]), dev], timeout=minutes * 60 + 600)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        if old.isdigit() and read(dev + "/max_freq") != old:
+            subprocess.run(["sudo", "-n", "tee", dev + "/max_freq"], input=old.encode(),
+                           stdout=subprocess.DEVNULL)
+        pg.display.init()
+        screen = pg.display.set_mode((0, 0), pg.FULLSCREEN)
+        pg.mouse.set_visible(False)
+    if code != 0: notice("GPU Stress", "Test crashed. See toolbox_error.log")
+
+def vk_test(freq, minutes):
+    path = gpu_dev() + "/max_freq"
+    old, low = read(path, ""), min(int(f) for f in read(gpu_dev() + "/available_frequencies").split())
+    exe, proc = "/tmp/r36_vkburn", None
+    st = {"runs": 0, "errors": 0, "device": "unknown", "fail": "", "seen": 0}
+    try:
+        shutil.copy(os.path.join(HERE, "vkburn"), exe); os.chmod(exe, 0o755)
+        if not set_max(low, path): return notice("Vulkan Stress", "Cannot set GPU clock")
+        r = subprocess.run([exe], stdout=subprocess.PIPE, universal_newlines=True, timeout=60)
+        if r.returncode: return notice("Vulkan Stress", r.stdout.strip()[:55] or "Test crashed")
+        found = [l for l in r.stdout.split("\n") if l.strip().isdigit()]
+        if not found: return notice("Vulkan Stress", "No reference result")
+        ref = found[-1].strip()
+        if not set_max(freq, path): return notice("Vulkan Stress", "The system refused that clock")
+        with open(os.path.join(HERE, "gpu_log.txt"), "a") as log:
+            def note(line):
+                log.write(line + "\n"); log.flush(); os.fsync(log.fileno())
+            note("--- vulkan stress %s limit=%d MHz %d min" % (time.ctime(), freq // 1000000, minutes))
+            proc = subprocess.Popen([exe, ref], stdout=subprocess.PIPE, universal_newlines=True)
+            def reader():
+                for line in proc.stdout:
+                    a, _, b = line.strip().partition(" ")
+                    if a == "device": st["device"] = b
+                    elif a == "error": st["fail"] = b
+                    elif a.isdigit() and b.isdigit():   # ignore driver chatter
+                        st.update(runs=int(a), errors=int(b), seen=time.time())
+            threading.Thread(target=reader, daemon=True).start()
+            start, tick, peak, state, el, last, rate = time.time(), 0, 0, "RUNNING", 0, 0, 0
+            st["seen"] = start
+            while "b" not in inputs():
+                t = temp() or 0
+                peak = max(peak, t)
+                clk = mhz(gpu_dev() + "/cur_freq", 1000000)
+                if state == "RUNNING":
+                    el = time.time() - start
+                    if time.time() - st["seen"] > 15: state = "STOPPED: GPU HUNG"
+                    if proc.poll() is not None: state = "STOPPED: TEST CRASHED"
+                    if el >= minutes * 60: state = "FINISHED"
+                    if t >= 90: state = "STOPPED: TOO HOT"
+                    if state != "RUNNING":
+                        proc.kill(); set_max(int(old), path); note(state + " " + st["fail"])
+                if state == "RUNNING" and time.time() >= tick:
+                    rate, last, tick = st["runs"] - last, st["runs"], time.time() + 1
+                    note("%ds temp=%.0f clock=%s runs=%d errors=%d" % (el, t, clk, st["runs"], st["errors"]))
+                frame("Vulkan GPU Stress", "B: Stop / Back")
+                rows = [("Status", state), ("GPU", st["device"][:30]), ("Limit", "%d MHz" % (freq // 1000000)),
+                        ("Clock now", clk), ("Temp", "%.0f C (peak %.0f)" % (t, peak)),
+                        ("Elapsed", "%02d:%02d" % divmod(int(el), 60)),
+                        ("Remaining", "%02d:%02d" % divmod(max(0, int(minutes * 60 - el)), 60)),
+                        ("Runs/sec", rate), ("Errors", "%d / %d" % (st["errors"], st["runs"]))]
+                for i, (k, v) in enumerate(rows):
+                    text(k, 40, 65 + i * 40, DIM)
+                    text(v, 220, 65 + i * 40, BAD if k == "Errors" and st["errors"] else FG)
+                flip()
+            note("end errors=%d" % st["errors"])
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        notice("Vulkan Stress", "Failed: %s" % e)
+    finally:
+        if proc: proc.kill()
+        if old.isdigit(): set_max(int(old), path)
+
+def gpu_menu(runner=None):
+    dev = gpu_dev()
+    freqs = sorted({int(f) for f in read(dev + "/available_frequencies", "").split()
+                    if f.isdigit()}, reverse=True) if dev else []
+    if not freqs: return notice("GPU Stress", "No GPU clock list found")
+    def pick(f):
+        return lambda: menu("GPU %d MHz limit" % (f // 1000000), [
+            ("%d min" % m, lambda m=m: (runner or gpu_test)(f, m)) for m in (1, 10, 30)])
+    menu("GPU max clock", [("%d MHz" % (f // 1000000), pick(f)) for f in freqs[:9]])
+
+def runtimes():
+    lines = ["-- System --", "Python " + platform.python_version(),
+             "SDL " + ".".join(map(str, pg.get_sdl_version())),
+             "%s %s" % platform.libc_ver(), "", "-- PortMaster runtimes --"]
+    found = []
+    for base in ("/roms/ports", "/roms2/ports", "/roms/tools", "/opt/system/Tools", "/opt/tools"):
+        found += glob.glob(base + "/PortMaster/libs/*.squashfs")
+    for f in sorted({os.path.realpath(f) for f in found}):
+        try:
+            with open(f, "rb") as h: ok = h.read(4) == b"hsqs"
+            lines.append("%s  %d MB%s" % (os.path.basename(f)[:-9], os.path.getsize(f) >> 20,
+                                          "" if ok else "  BAD HEADER"))
+            lines.append("    in " + os.path.dirname(f))
+        except OSError:
+            lines.append(os.path.basename(f) + "  UNREADABLE")
+    if not found: lines.append("None found")
+    return lines
+
+def kernel_errors():
+    out = run(["dmesg"])
+    if any("not permitted" in l for l in out[:3]):
+        out = run(["sudo", "-n", "dmesg"])
+    if any("not permitted" in l or "password" in l for l in out[:3]):
+        return ["Cannot read the kernel log (needs sudo)."]
+    groups = (("SD card / storage", r"mmc\d.*(error|timeout|fail)|I/O error|(FAT|EXT4)-fs.*error"),
+              ("Power / voltage", r"under.?voltage|brown.?out|regulator.*fail"),
+              ("Heat", r"thermal.*(crit|shut)|throttl|overheat"),
+              ("GPU", r"mali.*(fault|error|timeout)"),
+              ("Memory / crashes", r"out of memory|oom-kill|Oops|panic|segfault|Unable to handle"))
+    lines = []
+    for name, pat in groups:
+        hits = [l for l in out if re.search(pat, l, re.I)]
+        lines.append("== %s: %d ==" % (name, len(hits)))
+        for h in hits[-8:]: lines += textwrap.wrap(h, 56)
+    return lines + ["", "Since last boot only. A match is a clue, not proof."]
+
+def fill_worker(root, s, stop):
+    folder = os.path.join(root, ".r36_fill_test")
+    base = os.urandom(4 << 20)
+    data = lambda i: i.to_bytes(8, "little") + base[8:]
+    try:
+        shutil.rmtree(folder, ignore_errors=True)
+        total = (shutil.disk_usage(root).free - (200 << 20)) // (4 << 20)
+        if total < 1: s["status"] = "Not enough free space"; return
+        os.mkdir(folder)
+        for phase in ("Writing", "Checking"):
+            s["status"] = phase
+            start = time.time()
+            for first in range(0, total, 64):
+                mode = "wb" if phase == "Writing" else "rb"
+                with open(os.path.join(folder, "%05d" % first), mode, buffering=0) as f:
+                    if mode == "rb": drop_cache(f.fileno())
+                    for i in range(first, min(first + 64, total)):
+                        if stop.is_set(): return
+                        if mode == "wb":
+                            view = memoryview(data(i))
+                            while view: view = view[f.write(view):]
+                        elif f.read(4 << 20) != data(i): s["errors"] += 1
+                        done = (i + 1) * (4 << 20)
+                        rate = done / max(time.time() - start, 1e-6)
+                        s["progress"] = "%.1f of %.1f GB" % (done / 1e9, total * (4 << 20) / 1e9)
+                        s["speed"] = "%.1f MB/s" % (rate / 1e6)
+                        s["left"] = "%d min (this pass)" % ((total * (4 << 20) - done) / rate / 60)
+                    if mode == "wb": drop_cache(f.fileno())
+        s["status"] = "FAILED: bad data" if s["errors"] else "PASSED"
+    except OSError as e:
+        s["status"] = "Failed: %s" % e.strerror
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+def fill_test(root):
+    if root == "/roms2" and not os.path.ismount(root):
+        return notice("Full SD Check", "No SD2 mounted at /roms2")
+    s, stop = {"status": "Starting", "errors": 0}, threading.Event()
+    t = threading.Thread(target=fill_worker, args=(root, s, stop))
+    t.start()
+    try:
+        while "b" not in inputs():
+            frame("Full SD Check: " + root, "B: Stop (test files are removed)")
+            for i, k in enumerate(("status", "progress", "speed", "left", "errors")):
+                text(k.capitalize(), 30, 80 + i * 45, DIM); text(s.get(k, "-"), 220, 80 + i * 45)
+            text("Can take hours. Keep the charger connected.", 30, 360, HI)
+            flip()
+    finally:
+        stop.set(); t.join()
+
+def chatter_test():
+    released, count, presses = {}, {}, 0
+    last, drawn, combo = time.time(), 0, None
+    names = {i: n.upper() for n, i in labels.items()}
+    pg.event.clear()
+    while joy:
+        now = time.time()
+        for e in pg.event.get():
+            if e.type == pg.JOYBUTTONDOWN:
+                presses, last = presses + 1, now
+                if now - released.get(e.button, 0) < 0.04:
+                    count[e.button] = count.get(e.button, 0) + 1
+            elif e.type == pg.JOYBUTTONUP: released[e.button] = now
+        held = joy.get_button(keys["select"]) and joy.get_button(keys["start"])
+        combo = (combo or now) if held else None
+        if (combo and now - combo > 1) or now - last > 15: break
+        if now - drawn > 0.1:
+            drawn = now
+            frame("Button Chatter", "Tap each button many times. Select+Start or 15 s idle")
+            text("Presses: %d" % presses, 20, 70)
+            text("Double triggers:" if count else "No double triggers so far", 20, 110, BAD if count else OK)
+            for n, (b, c) in enumerate(sorted(count.items())[:9]):
+                text("%s: %d" % (names.get(b, b), c), 40, 145 + n * 28)
+            pg.transform.scale(canvas, screen.get_size(), screen); pg.display.flip()
+        time.sleep(0.002)
+
+def battery_test(minutes):
+    bats = [d for d in glob.glob("/sys/class/power_supply/*") if read(d + "/capacity", "")]
+    if not bats: return notice("Battery Drain", "No battery information")
+    d, stop = bats[0], threading.Event()
+    def load():
+        while not stop.is_set(): hashlib.pbkdf2_hmac("sha256", b"r36", b"drain", 20000)
+    for _ in range(os.cpu_count() or 4): threading.Thread(target=load, daemon=True).start()
+    start, tick, first, low, el = time.time(), 0, read(d + "/capacity"), 99.0, 0
+    try:
+        with open(os.path.join(HERE, "battery_log.txt"), "a") as log:
+            log.write("--- %s %d min\n" % (time.ctime(), minutes))
+            while "b" not in inputs():
+                if not stop.is_set():
+                    el = time.time() - start
+                    if el >= minutes * 60: stop.set()
+                cap, v = read(d + "/capacity"), read(d + "/voltage_now", "")
+                volts = int(v) / 1e6 if v.isdigit() else 0
+                if volts: low = min(low, volts)
+                state = read(d + "/status")
+                if time.time() >= tick and not stop.is_set():
+                    tick = time.time() + 5
+                    log.write("%ds %s%% %.3fV %s\n" % (el, cap, volts, state))
+                    log.flush(); os.fsync(log.fileno())
+                frame("Battery Drain", "Unplug the charger.  B: Stop / Back")
+                rows = (("Status", "FINISHED" if stop.is_set() else "RUNNING"), ("Charger", state),
+                        ("Charge", "%s%% (started %s%%)" % (cap, first)),
+                        ("Voltage", "%.3f V" % volts if volts else "unknown"),
+                        ("Lowest", "%.3f V" % low if low < 99 else "unknown"),
+                        ("Elapsed", "%02d:%02d" % divmod(int(el), 60)))
+                for i, (k, val) in enumerate(rows):
+                    text(k, 40, 80 + i * 45, DIM); text(val, 220, 80 + i * 45)
+                flip()
+    finally:
+        stop.set()
+
+def plug_test():
+    tick, rows = 0, []
+    while "b" not in inputs():
+        if time.time() >= tick:
+            tick = time.time() + 1
+            jack, name = [], ""
+            for l in run(["amixer", "-c", "0", "contents"], 3):
+                if "name=" in l: name = l.split("name=")[1].strip("'")
+                elif ": values=" in l and "Jack" in name:
+                    jack.append("%s: %s" % (name, l.split("=")[1]))
+            jack += [read(f) for f in glob.glob("/sys/class/extcon/*/state")]
+            usb = [read(f) for f in glob.glob("/sys/bus/usb/devices/[0-9]*/product")]
+            rows = (["-- Jack / connector state --"] + (jack or ["Not reported by this device"])
+                    + ["", "-- USB devices --"] + (usb or ["None"]))
+        frame("Headphone / USB", "Plug and unplug.  B: Back")
+        for i, line in enumerate(" ".join(r.split()) for r in rows[:13]):
+            text(line[:55], 20, 60 + i * 27)
+        flip()
+
+def brightness_test():
+    dirs = glob.glob("/sys/class/backlight/*")
+    if not dirs: return notice("Brightness", "No backlight control found")
+    path = dirs[0] + "/brightness"
+    old, top = read(path), int(read(dirs[0] + "/max_brightness", "255"))
+    level, ok = 10, True
+    try:
+        while True:
+            for k in inputs():
+                if k == "b": return
+                if k in ("left", "right"):
+                    level = max(1, min(10, level + (1 if k == "right" else -1)))
+                    ok = set_max(max(1, top * level // 10), path)
+            frame("Brightness", "Left/Right: Change   B: Back")
+            pg.draw.rect(canvas, FG, (60, 150, 520, 90))
+            text("Level %d / 10" % level if ok else "Cannot change brightness", 60, 280, FG, big)
+            flip()
+    finally:
+        if old.isdigit(): set_max(int(old), path)
+
+def choose(title, note, options):
+    sel = 0
+    pg.event.clear()
+    while True:
+        for k in inputs():
+            if k == "up": sel = (sel - 1) % len(options)
+            if k == "down": sel = (sel + 1) % len(options)
+            if k == "a": return options[sel]
+            if k == "b": return "Quit"
+        frame(title, "Up/Down: Move   A: Select   B: Quit")
+        text(note, 20, 80, DIM)
+        for i, o in enumerate(options):
+            text(("> " if i == sel else "  ") + o, 40, 150 + i * 45, HI if i == sel else FG, big)
+        flip()
+
+def top_gpu():
+    dev = gpu_dev()
+    f = [int(x) for x in read(dev + "/available_frequencies", "").split()] if dev else []
+    return max(f) if f else None
+
+def run_all():
+    net = lambda: any(n.startswith("wl") for n in os.listdir("/sys/class/net"))
+    bt = lambda: bool(glob.glob("/sys/class/bluetooth/*"))
+    yes = lambda: True
+    steps = [("Screen colours", screen_test, yes), ("Buttons", button_test, yes),
+             ("Button chatter", chatter_test, yes), ("Sticks", stick_test, yes), ("Rumble", rumble, yes),
+             ("Speakers/headphones", audio_test, yes), ("Jack and USB", plug_test, yes),
+             ("Brightness", brightness_test, yes), ("SD1 speed", lambda: sd_test("/roms"), yes),
+             ("SD2 speed", lambda: sd_test("/roms2"), lambda: os.path.ismount("/roms2")),
+             ("RAM 5 min", ram_test, yes), ("CPU 1 min", lambda: cpu_test(1), yes),
+             ("GPU 1 min", lambda: gpu_test(top_gpu(), 1), top_gpu),
+             ("Wi-Fi", lambda: show_job("Wi-Fi", wifi_job), net),
+             ("Bluetooth", lambda: show_job("Bluetooth", bt_job), bt),
+             ("Power monitor", power_monitor, yes),
+             ("Kernel errors", lambda: show_job("Kernel errors", kernel_errors), yes)]
+    path = os.path.join(HERE, time.strftime("report_checklist_%Y%m%d_%H%M%S.txt"))
+    with open(path, "w") as f:
+        f.writelines("%s: %s\n" % r for r in sysinfo())
+        f.write("\n-- Checklist --\n")
+        for n, (name, fn, present) in enumerate(steps):
+            title = "Run All %d/%d" % (n + 1, len(steps))
+            if not present():
+                result = "Not present"
+            else:
+                pick = choose(title, name, ["Run test", "Skip"])
+                if pick == "Quit": break
+                result = "Skipped"
+                if pick == "Run test":
+                    fn()
+                    result = choose(title, "Result for " + name, ["Pass", "Fail", "Not present", "Skipped"])
+                    if result == "Quit": break
+            f.write("%s: %s\n" % (name, result)); f.flush()
+    view_file(path)
+
 def main():
     learn_keys()
-    menu("R36 Testing Toolbox v0.5", [
-        ("System Info", show_info),
+    menu("R36 Testing Toolbox v0.12", [
+        ("Run All checklist", run_all),
+        ("System Info", lambda: menu("System Info", [("Hardware and OS", show_info),
+            ("Runtimes", lambda: show_job("Runtimes", runtimes)),
+            ("Kernel errors", lambda: show_job("Kernel errors", kernel_errors))])),
         ("Controller", lambda: menu("Controller", [("Button test", button_test),
-            ("Sticks: drift / dead zone / circle", stick_test), ("Rumble", rumble), ("Redo button setup", lambda: learn_keys(True))])),
+            ("Sticks: drift / dead zone / circle", stick_test), ("Rumble", rumble), ("Button chatter", chatter_test), ("Redo button setup", lambda: learn_keys(True))])),
         ("Sound & Vision", lambda: menu("Sound & Vision", [("Dead pixels / colours", screen_test),
-            ("Speakers / headphones", audio_test), ("Refresh rate", None)])),
+            ("Speakers / headphones", audio_test),
+            ("Headphone / USB detect", plug_test), ("Brightness", brightness_test)])),
         ("Performance & Stability", lambda: menu("Performance", [
             ("CPU stress 1 min", lambda: cpu_test(1)), ("CPU stress 10 min", lambda: cpu_test(10)),
             ("CPU stress 30 min", lambda: cpu_test(30)), ("RAM test 5 min", ram_test),
             ("CPU max stress (pick clock)", clock_menu),
             ("OpenGL ES info", gl_info),
             ("Vulkan info", lambda: show_job("Vulkan", lambda: run(["vulkaninfo", "--summary"]))),
-            ("GPU stress", None)])),
+            ("GPU stress: OpenGL ES", gpu_menu), ("GPU stress: Vulkan", lambda: gpu_menu(vk_test))])),
         ("Storage", lambda: menu("Storage", [("Test SD1 (/roms)", lambda: sd_test("/roms")),
-            ("Test SD2 (/roms2)", lambda: sd_test("/roms2"))])),
+            ("Test SD2 (/roms2)", lambda: sd_test("/roms2")),
+            ("Full check SD1 (slow)", lambda: fill_test("/roms")),
+            ("Full check SD2 (slow)", lambda: fill_test("/roms2"))])),
         ("Wireless", lambda: menu("Wireless", [("Wi-Fi test", lambda: show_job("Wi-Fi", wifi_job)),
             ("Bluetooth test", lambda: show_job("Bluetooth", bt_job))])),
-        ("Power monitor", power_monitor),
+        ("Power", lambda: menu("Power", [("Power monitor", power_monitor),
+            ("Battery drain 10 min", lambda: battery_test(10)),
+            ("Battery drain 30 min", lambda: battery_test(30))])),
         ("Reports", lambda: menu("Reports", [("Save system report", save_report),
             ("View results", view_results), ("Clean up results", cleanup)])),
     ])
