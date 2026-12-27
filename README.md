@@ -17,7 +17,7 @@ Please note: this is tested on only a small number of setups. Stress testing, ov
 | Hardware | Operating System | Status |
 |---|---|---|
 | R36S | (d)Ark4Clone / dArkOSen / DavOS | ✅ Tested |
-| R36H Pro Max | (d)Ark4Clone / dArkOSen / DavOS | ✅ Tested |
+| R36H Pro Max | Stock ArkOS / (d)Ark4Clone / dArkOSen / DavOS | ✅ Tested |
 | Other RK3326-based handhelds | Compatible ArkOS / dArkOS variants | Untested |
 
 ### Testing Notes
