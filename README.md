@@ -326,6 +326,7 @@ zig cc -target aarch64-linux-gnu.2.28 -O2 -s -I. -idirafter /usr/include vkburn.
 ## Credits
 
 - **AnubisWithCoffee** – Creator and developer of R36 Testing Toolbox.
+- **Claude** – Assistance with coding
 - **pygame** – Used for the graphical interface. Licensed under LGPL.
 
 ---
